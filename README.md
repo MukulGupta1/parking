@@ -1,5 +1,7 @@
 # Can I park here? (SF)
 
+Live at **https://www.mukulg.com/parking**
+
 One static page. Shows street sweeping (per side of the street) and time limits / permit areas
 for any spot in San Francisco, straight from DataSF's live APIs. No server.
 
@@ -9,3 +11,5 @@ for any spot in San Francisco, straight from DataSF's live APIs. No server.
 - Deep link: `?lat=37.76&lon=-122.43&save=1` looks up and saves a spot (for an iPhone Shortcut).
 
 Run locally: `python3 -m http.server` in this folder, open http://localhost:8000.
+
+Hosted with GitHub Pages from `main` (root). MIT licensed.
