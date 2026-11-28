@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Can I park here? · SF</title>
-  <meta name="description" content="Street sweeping, time limits and meters for any spot in San Francisco, from the city's open data.">
+  <meta name="description" content="Street sweeping and time limits for any spot in San Francisco, from the city's open data.">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🅿️</text></svg>">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
@@ -47,7 +47,7 @@
 <body>
 <main>
   <h1>🅿️ Can I park here?</h1>
-  <p class="sub">Street sweeping, time limits and meters for any spot in San Francisco.</p>
+  <p class="sub">Street sweeping and time limits for any spot in San Francisco.</p>
 
   <div class="row">
     <button class="primary" id="locate">📍 Use my location</button>
@@ -63,7 +63,7 @@
   <div id="results"></div>
 
   <footer>
-    Data: <a href="https://data.sf.gov">DataSF</a> (SFMTA street sweeping, parking regulations, meters) ·
+    Data: <a href="https://data.sf.gov">DataSF</a> (SFMTA street sweeping, parking regulations) ·
     Map &amp; addresses © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors.
     City data can be incomplete or out of date — always check the posted signs.
   </footer>
@@ -72,7 +72,7 @@
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
 <script>
 const API = 'https://data.sf.gov/resource/';
-const SWEEP = 'yhqp-riqs', REGS = 'hi6h-neyh', METERS = '8vzz-qzz9';
+const SWEEP = 'yhqp-riqs', REGS = 'hi6h-neyh';
 const TZ = 'America/Los_Angeles';
 const SF_BOX = { w:-122.52, s:37.70, e:-122.35, n:37.83 };
 const $ = id => document.getElementById(id);
@@ -187,13 +187,11 @@ async function lookup(lat, lon, label) {
   $('results').innerHTML = '';
   overlay.clearLayers();
   try {
-    const [sweep, regs, meters] = await Promise.all([
+    const [sweep, regs] = await Promise.all([
       soql(SWEEP, { $where: `intersects(line,'${bbox(lat, lon, 45)}')`, $limit: 200 }),
       soql(REGS, { $where: `intersects(shape,'${bbox(lat, lon, 40)}')`, $limit: 100 }),
-      soql(METERS, { $where: `within_circle(shape,${lat},${lon},25) AND active_meter_flag='M'`,
-                     $select: 'street_name,count(*) as n', $group: 'street_name' }),
     ]);
-    current = analyse(lat, lon, label, sweep, regs, meters);
+    current = analyse(lat, lon, label, sweep, regs);
     render(current);
     $('status').textContent = label ? label : '';
   } catch (err) {
@@ -201,7 +199,7 @@ async function lookup(lat, lon, label) {
   }
 }
 
-function analyse(lat, lon, label, sweep, regs, meters) {
+function analyse(lat, lon, label, sweep, regs) {
   // nearest street segment (cnn), then its sides
   let best = null;
   for (const r of sweep) {
@@ -237,9 +235,8 @@ function analyse(lat, lon, label, sweep, regs, meters) {
     if (seen.has(key)) continue; seen.add(key);
     rules.push(g);
   }
-  const meterCount = meters.reduce((s, m) => s + +m.n, 0);
   return { lat, lon, label, street: best && best.r.corridor, limits: best && best.r.limits,
-           sides, rules, meterCount, meterStreets: meters.map(m => m.street_name) };
+           sides, rules };
 }
 
 function ruleText(g) {
@@ -284,10 +281,6 @@ function render(c) {
        : '<div class="muted">No time limits or permit rules on file for this block. Curb colors (red, yellow, white, green, blue) aren\'t in this data — check the curb.</div>';
   html += `</div>`;
 
-  html += `<div class="card"><h2>Meters</h2>`;
-  html += c.meterCount ? `<div><span class="warn">${c.meterCount} metered space${c.meterCount > 1 ? 's' : ''} nearby</span> on ${[...new Set(c.meterStreets)].join(', ')}.</div><div class="muted">Hours and rates are posted on the meter; pay by app or at the meter.</div>`
-       : '<div class="ok">No meters right here.</div>';
-  html += `</div>`;
 
   html += `<div class="row"><button class="primary" id="savecar">🚗 I parked here</button></div>`;
   $('results').innerHTML = html;
@@ -310,7 +303,7 @@ async function showCar() {
   let next = null, side = car.side;
   try {
     const sweep = await soql(SWEEP, { $where: `intersects(line,'${bbox(car.lat, car.lon, 45)}')`, $limit: 200 });
-    const c = analyse(car.lat, car.lon, car.label, sweep, [], []);
+    const c = analyse(car.lat, car.lon, car.label, sweep, []);
     const s = c.sides.find(x => x.side === side) || c.sides[0];
     if (s) { next = s.next; side = s.side; }
   } catch (e) {}
