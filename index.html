@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Can I park here? · SF</title>
+  <meta name="description" content="Street sweeping, time limits and meters for any spot in San Francisco, from the city's open data.">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🅿️</text></svg>">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
+  <style>
+    :root { --bg:#fbfaf7; --fg:#1d1c1a; --muted:#6b6862; --line:#e6e2da; --card:#fff;
+            --ok:#1f8a4c; --warn:#b26a00; --bad:#c62828; --accent:#3d5afe; }
+    @media (prefers-color-scheme: dark) {
+      :root { --bg:#141413; --fg:#ecebe7; --muted:#9a978f; --line:#2a2926; --card:#1c1b19;
+              --ok:#4cc27e; --warn:#f0a43a; --bad:#ef6b6b; --accent:#8c9eff; }
+    }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--fg);
+      font:16px/1.5 ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif; }
+    main { max-width:40rem; margin:0 auto; padding:1.5rem 1rem 3rem; }
+    h1 { font-size:1.5rem; margin:0 0 .25rem; letter-spacing:-.02em; }
+    .sub { color:var(--muted); margin:0 0 1rem; font-size:.95rem; }
+    .row { display:flex; gap:.5rem; flex-wrap:wrap; }
+    input[type=text] { flex:1 1 14rem; min-width:0; font:inherit; padding:.65rem .8rem; border-radius:10px;
+      border:1px solid var(--line); background:var(--card); color:var(--fg); }
+    button { font:inherit; padding:.65rem .9rem; border-radius:10px; border:1px solid var(--line);
+      background:var(--card); color:var(--fg); cursor:pointer; white-space:nowrap; }
+    button.primary { background:var(--fg); color:var(--bg); border-color:var(--fg); }
+    button:disabled { opacity:.5; cursor:default; }
+    #map { height:280px; border-radius:14px; margin:1rem 0; border:1px solid var(--line); z-index:0; }
+    .hint { color:var(--muted); font-size:.85rem; margin:-.5rem 0 1rem; }
+    .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:1rem; margin:0 0 .75rem; }
+    .card h2 { font-size:.8rem; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); margin:0 0 .5rem; font-weight:600; }
+    .big { font-size:1.15rem; font-weight:600; }
+    .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); }
+    .muted { color:var(--muted); font-size:.9rem; }
+    .side { padding:.5rem 0; border-top:1px solid var(--line); }
+    .side:first-of-type { border-top:0; }
+    .tag { display:inline-block; font-size:.75rem; padding:.05rem .45rem; border-radius:99px; border:1px solid currentColor; margin-left:.35rem; vertical-align:1px; }
+    ul.plain { margin:.25rem 0 0; padding-left:1.1rem; }
+    #status { min-height:1.5rem; color:var(--muted); font-size:.9rem; }
+    footer { color:var(--muted); font-size:.8rem; margin-top:2rem; }
+    footer a { color:inherit; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>🅿️ Can I park here?</h1>
+  <p class="sub">Street sweeping, time limits and meters for any spot in San Francisco.</p>
+
+  <div class="row">
+    <button class="primary" id="locate">📍 Use my location</button>
+    <input type="text" id="addr" placeholder="or type an address, e.g. 400 Castro St" autocomplete="street-address">
+    <button id="go">Look up</button>
+  </div>
+
+  <div id="map"></div>
+  <p class="hint">Tap the map to move the pin to the exact side of the street.</p>
+  <div id="status"></div>
+
+  <div id="car"></div>
+  <div id="results"></div>
+
+  <footer>
+    Data: <a href="https://data.sf.gov">DataSF</a> (SFMTA street sweeping, parking regulations, meters) ·
+    Map &amp; addresses © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors.
+    City data can be incomplete or out of date — always check the posted signs.
+  </footer>
+</main>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+<script>
+const API = 'https://data.sf.gov/resource/';
+const SWEEP = 'yhqp-riqs', REGS = 'hi6h-neyh', METERS = '8vzz-qzz9';
+const TZ = 'America/Los_Angeles';
+const SF_BOX = { w:-122.52, s:37.70, e:-122.35, n:37.83 };
+const $ = id => document.getElementById(id);
+
+// ---------- map ----------
+const map = L.map('map', { zoomControl:true }).setView([37.7749, -122.4194], 13);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19, attribution: '© OpenStreetMap'
+}).addTo(map);
+let pin = null, overlay = L.layerGroup().addTo(map);
+map.on('click', e => lookup(e.latlng.lat, e.latlng.lng));
+
+// ---------- geometry helpers (local metres) ----------
+function toXY(lat0, lon0, lat, lon) {
+  return [(lon - lon0) * 111320 * Math.cos(lat0 * Math.PI/180), (lat - lat0) * 110540];
+}
+// closest point on a polyline to the origin (point = 0,0); returns {d, vx, vy} where v points line->point
+function nearestOnLine(lat0, lon0, coords) {
+  let best = { d: Infinity, vx: 0, vy: 0 };
+  for (let i = 0; i < coords.length - 1; i++) {
+    const [ax, ay] = toXY(lat0, lon0, coords[i][1], coords[i][0]);
+    const [bx, by] = toXY(lat0, lon0, coords[i+1][1], coords[i+1][0]);
+    const dx = bx-ax, dy = by-ay, len2 = dx*dx + dy*dy || 1e-9;
+    const t = Math.max(0, Math.min(1, -(ax*dx + ay*dy) / len2));
+    const px = ax + t*dx, py = ay + t*dy, d = Math.hypot(px, py);
+    if (d < best.d) best = { d, vx: -px, vy: -py };
+  }
+  return best;
+}
+const SIDE_VEC = { North:[0,1], South:[0,-1], East:[1,0], West:[-1,0],
+  NorthEast:[.707,.707], NorthWest:[-.707,.707], SouthEast:[.707,-.707], SouthWest:[-.707,-.707] };
+
+function bbox(lat, lon, m) {
+  const dLat = m / 110540, dLon = m / (111320 * Math.cos(lat*Math.PI/180));
+  const w = lon-dLon, e = lon+dLon, s = lat-dLat, n = lat+dLat;
+  return `POLYGON((${w} ${s},${e} ${s},${e} ${n},${w} ${n},${w} ${s}))`;
+}
+async function soql(id, params) {
+  const u = new URL(API + id + '.json');
+  for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
+  const r = await fetch(u);
+  if (!r.ok) throw new Error(`City data request failed (${r.status})`);
+  return r.json();
+}
+
+// ---------- time helpers (always Pacific time) ----------
+function ptParts(ms = Date.now()) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone:TZ, hourCycle:'h23',
+    year:'numeric', month:'numeric', day:'numeric', hour:'numeric', minute:'numeric', weekday:'short' })
+    .formatToParts(ms).map(x => [x.type, x.value]));
+  return { y:+p.year, m:+p.month, d:+p.day, h:+p.hour, min:+p.minute };
+}
+function ptToEpoch(y, m, d, h) {           // Pacific wall-clock -> epoch ms
+  let t = Date.UTC(y, m-1, d, h);
+  for (let i = 0; i < 2; i++) {
+    const p = ptParts(t);
+    t += Date.UTC(y, m-1, d, h) - Date.UTC(p.y, p.m-1, p.d, p.h, p.min);
+  }
+  return t;
+}
+const DOW = { Sun:0, Mon:1, Tues:2, Wed:3, Thu:4, Fri:5, Sat:6 };
+const DAYNAME = { Sun:'Sun', Mon:'Mon', Tues:'Tue', Wed:'Wed', Thu:'Thu', Fri:'Fri', Sat:'Sat' };
+function fmtHour(h) { h = +h; const ap = h >= 12 && h < 24 ? 'pm' : 'am'; const hh = h % 12 || 12; return hh + ap; }
+const ORD = ['1st','2nd','3rd','4th','5th'];
+
+// next sweep start/end (epoch ms) for one schedule row, looking ~9 weeks ahead
+function nextSweep(row) {
+  if (!(row.weekday in DOW)) return null;
+  const now = ptParts(), nowMs = Date.now();
+  for (let i = 0; i < 63; i++) {
+    const dt = new Date(Date.UTC(now.y, now.m-1, now.d + i));
+    if (dt.getUTCDay() !== DOW[row.weekday]) continue;
+    const nth = Math.ceil(dt.getUTCDate() / 7);
+    if (+row['week' + nth] !== 1) continue;
+    const y = dt.getUTCFullYear(), m = dt.getUTCMonth()+1, d = dt.getUTCDate();
+    const start = ptToEpoch(y, m, d, +row.fromhour), end = ptToEpoch(y, m, d, +row.tohour);
+    if (end <= nowMs) continue;
+    return { start, end, y, m, d, from:+row.fromhour, to:+row.tohour };
+  }
+  return null;
+}
+function weeksText(row) {
+  const w = [1,2,3,4,5].filter(n => +row['week'+n] === 1);
+  if (w.length === 5) return 'every';
+  if (w.length === 2 && w[0] === 1 && w[1] === 3) return '1st & 3rd';
+  if (w.length === 2 && w[0] === 2 && w[1] === 4) return '2nd & 4th';
+  return w.map(n => ORD[n-1]).join(', ');
+}
+function until(ms) {
+  const mins = Math.round((ms - Date.now()) / 60000);
+  if (mins <= 0) return 'now';
+  if (mins < 60) return `in ${mins} min`;
+  const h = Math.round(mins / 60);
+  if (h < 48) return `in ${h} hr`;
+  return `in ${Math.round(h / 24)} days`;
+}
+function fmtDay(ns) {
+  return new Intl.DateTimeFormat('en-US', { timeZone:TZ, weekday:'short', month:'short', day:'numeric' }).format(ns.start);
+}
+
+// ---------- lookup ----------
+let current = null;   // last lookup result {lat, lon, label, sides, nextForSide}
+
+async function lookup(lat, lon, label) {
+  if (lat < SF_BOX.s || lat > SF_BOX.n || lon < SF_BOX.w || lon > SF_BOX.e) {
+    $('status').textContent = 'That spot looks outside San Francisco — this only covers SF streets.';
+    return;
+  }
+  if (pin) pin.setLatLng([lat, lon]); else pin = L.marker([lat, lon]).addTo(map);
+  map.setView([lat, lon], Math.max(map.getZoom(), 17));
+  $('status').textContent = 'Checking city data…';
+  $('results').innerHTML = '';
+  overlay.clearLayers();
+  try {
+    const [sweep, regs, meters] = await Promise.all([
+      soql(SWEEP, { $where: `intersects(line,'${bbox(lat, lon, 45)}')`, $limit: 200 }),
+      soql(REGS, { $where: `intersects(shape,'${bbox(lat, lon, 40)}')`, $limit: 100 }),
+      soql(METERS, { $where: `within_circle(shape,${lat},${lon},25) AND active_meter_flag='M'`,
+                     $select: 'street_name,count(*) as n', $group: 'street_name' }),
+    ]);
+    current = analyse(lat, lon, label, sweep, regs, meters);
+    render(current);
+    $('status').textContent = label ? label : '';
+  } catch (err) {
+    $('status').innerHTML = `<span class="bad">Couldn't load city data: ${err.message}</span>`;
+  }
+}
+
+function analyse(lat, lon, label, sweep, regs, meters) {
+  // nearest street segment (cnn), then its sides
+  let best = null;
+  for (const r of sweep) {
+    if (!r.line) continue;
+    const n = nearestOnLine(lat, lon, r.line.coordinates);
+    if (!best || n.d < best.n.d) best = { r, n };
+  }
+  let sides = [];
+  if (best) {
+    const rows = sweep.filter(r => r.cnn === best.r.cnn);
+    const bySide = {};
+    for (const r of rows) (bySide[r.blockside || 'Unknown'] ||= []).push(r);
+    const off = best.n, len = Math.hypot(off.vx, off.vy) || 1;
+    sides = Object.entries(bySide).map(([side, rs]) => {
+      const v = SIDE_VEC[side];
+      const score = v ? (off.vx*v[0] + off.vy*v[1]) / len : 0;
+      const next = rs.map(nextSweep).filter(Boolean).sort((a, b) => a.start - b.start)[0] || null;
+      return { side, rows: rs, score, next };
+    }).sort((a, b) => b.score - a.score);
+    if (sides.length > 1 && best.n.d > 1.5 && sides[0].score > 0.3) sides[0].likely = true;
+    for (const r of rows) {
+      if (r.line) overlay.addLayer(L.polyline(r.line.coordinates.map(c => [c[1], c[0]]),
+        { color: '#3d5afe', weight: 6, opacity: .45 }));
+    }
+  }
+  // regulations within ~20 m
+  const seen = new Set(), rules = [];
+  for (const g of regs) {
+    if (!g.shape || !g.regulation) continue;
+    const d = Math.min(...g.shape.coordinates.map(c => nearestOnLine(lat, lon, c).d));
+    if (d > 20) continue;
+    const key = [g.regulation, g.days, g.hours, g.hrlimit, g.rpparea1, g.rpparea2].join('|').toLowerCase();
+    if (seen.has(key)) continue; seen.add(key);
+    rules.push(g);
+  }
+  const meterCount = meters.reduce((s, m) => s + +m.n, 0);
+  return { lat, lon, label, street: best && best.r.corridor, limits: best && best.r.limits,
+           sides, rules, meterCount, meterStreets: meters.map(m => m.street_name) };
+}
+
+function ruleText(g) {
+  const reg = g.regulation.toLowerCase();
+  const when = [g.days, g.from_time && g.to_time ? `${g.from_time}–${g.to_time}` : g.hours].filter(Boolean).join(', ');
+  const areas = [g.rpparea1, g.rpparea2].filter(a => a && a !== '-' ).join(' / ');
+  let main;
+  if (reg.startsWith('time limited')) main = `${g.hrlimit ? g.hrlimit + '-hour limit' : 'Time limited'}${when ? ' · ' + when : ''}`;
+  else main = g.regulation + (when ? ' · ' + when : '');
+  const permit = areas ? ` — permit area ${areas} exempt` : '';
+  const cls = /no parking|no stopping|tow/.test(reg) ? 'bad' : 'warn';
+  return `<li><span class="${cls}">${main}</span>${permit}</li>`;
+}
+
+function sideBlock(s) {
+  const sched = s.rows.filter(r => r.weekday in DOW)
+    .map(r => `${weeksText(r)} ${DAYNAME[r.weekday]} ${fmtHour(r.fromhour)}–${fmtHour(r.tohour)}`);
+  const holidayNote = s.rows.some(r => r.holidays === '0') ? ' · not on holidays' : '';
+  let nextLine = '<span class="muted">No upcoming sweeping found.</span>';
+  if (s.next) {
+    const soon = s.next.start - Date.now() < 24*3600e3;
+    const active = s.next.start <= Date.now();
+    nextLine = `<span class="big ${active ? 'bad' : soon ? 'warn' : 'ok'}">${active ? 'Sweeping now' : 'Next sweep ' + until(s.next.start)}</span>
+      <div class="muted">${fmtDay(s.next)}, ${fmtHour(s.next.from)}–${fmtHour(s.next.to)}</div>`;
+  }
+  return `<div class="side">
+    <div><strong>${s.side} side</strong>${s.likely ? '<span class="tag">your side</span>' : ''}</div>
+    ${nextLine}
+    <div class="muted">${sched.join('; ') || '—'}${holidayNote}</div>
+  </div>`;
+}
+
+function render(c) {
+  let html = '';
+  html += `<div class="card"><h2>Street sweeping${c.street ? ' · ' + c.street : ''}</h2>`;
+  if (c.limits) html += `<div class="muted" style="margin-bottom:.25rem">${c.limits}</div>`;
+  html += c.sides.length ? c.sides.map(sideBlock).join('') : '<div class="muted">No street sweeping found for this block.</div>';
+  html += `</div>`;
+
+  html += `<div class="card"><h2>Parking rules</h2>`;
+  html += c.rules.length ? `<ul class="plain">${c.rules.map(ruleText).join('')}</ul>`
+       : '<div class="muted">No time limits or permit rules on file for this block. Curb colors (red, yellow, white, green, blue) aren\'t in this data — check the curb.</div>';
+  html += `</div>`;
+
+  html += `<div class="card"><h2>Meters</h2>`;
+  html += c.meterCount ? `<div><span class="warn">${c.meterCount} metered space${c.meterCount > 1 ? 's' : ''} nearby</span> on ${[...new Set(c.meterStreets)].join(', ')}.</div><div class="muted">Hours and rates are posted on the meter; pay by app or at the meter.</div>`
+       : '<div class="ok">No meters right here.</div>';
+  html += `</div>`;
+
+  html += `<div class="row"><button class="primary" id="savecar">🚗 I parked here</button></div>`;
+  $('results').innerHTML = html;
+  $('savecar').onclick = () => saveCar(c);
+}
+
+// ---------- saved car ----------
+function saveCar(c) {
+  const mine = c.sides.find(s => s.likely) || c.sides[0];
+  const car = { lat: c.lat, lon: c.lon, label: c.label || c.street || 'Your car', street: c.street,
+                side: mine ? mine.side : null, savedAt: Date.now() };
+  localStorage.setItem('car', JSON.stringify(car));
+  showCar();
+  $('car').scrollIntoView({ behavior: 'smooth' });
+}
+async function showCar() {
+  const car = JSON.parse(localStorage.getItem('car') || 'null');
+  if (!car) { $('car').innerHTML = ''; return; }
+  $('car').innerHTML = `<div class="card"><h2>Your car</h2><div class="muted">Checking…</div></div>`;
+  let next = null, side = car.side;
+  try {
+    const sweep = await soql(SWEEP, { $where: `intersects(line,'${bbox(car.lat, car.lon, 45)}')`, $limit: 200 });
+    const c = analyse(car.lat, car.lon, car.label, sweep, [], []);
+    const s = c.sides.find(x => x.side === side) || c.sides[0];
+    if (s) { next = s.next; side = s.side; }
+  } catch (e) {}
+  const parked = new Intl.DateTimeFormat('en-US', { timeZone:TZ, weekday:'short', hour:'numeric', minute:'2-digit' }).format(car.savedAt);
+  $('car').innerHTML = `<div class="card"><h2>Your car</h2>
+    <div class="big">${car.street || car.label}${side ? ', ' + side + ' side' : ''}</div>
+    <div class="muted">Parked ${parked}</div>
+    ${next ? `<div style="margin-top:.4rem" class="${next.start - Date.now() < 24*3600e3 ? 'warn' : 'ok'}">Move by ${fmtDay(next)} ${fmtHour(next.from)} (${until(next.start)})</div>`
+           : '<div style="margin-top:.4rem" class="muted">No upcoming sweeping found for this spot.</div>'}
+    <div class="row" style="margin-top:.75rem">
+      ${next ? '<button id="remind">⏰ Add reminder</button>' : ''}
+      <button id="showcar">Show on map</button>
+      <button id="clearcar">Clear</button>
+    </div></div>`;
+  if (next) $('remind').onclick = () => downloadIcs(car, next);
+  $('showcar').onclick = () => lookup(car.lat, car.lon, car.label);
+  $('clearcar').onclick = () => { localStorage.removeItem('car'); showCar(); };
+}
+function downloadIcs(car, ns) {
+  const pad = n => String(n).padStart(2, '0');
+  const local = (h) => `${ns.y}${pad(ns.m)}${pad(ns.d)}T${pad(h)}0000`;
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
+  const where = `${car.street || car.label}${car.side ? ' (' + car.side + ' side)' : ''}`;
+  const ics = [
+    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//can-i-park-here//EN', 'BEGIN:VEVENT',
+    `UID:${Date.now()}@can-i-park-here`, `DTSTAMP:${stamp}`,
+    `DTSTART;TZID=${TZ}:${local(ns.from)}`, `DTEND;TZID=${TZ}:${local(ns.to)}`,
+    `SUMMARY:🚗 Move car — street sweeping`, `LOCATION:${where}`,
+    `DESCRIPTION:Street sweeping ${fmtHour(ns.from)}-${fmtHour(ns.to)} at ${where}.`,
+    `GEO:${car.lat};${car.lon}`,
+    'BEGIN:VALARM', 'TRIGGER:-PT12H', 'ACTION:DISPLAY', 'DESCRIPTION:Street sweeping tomorrow — move your car', 'END:VALARM',
+    'BEGIN:VALARM', 'TRIGGER:-PT1H', 'ACTION:DISPLAY', 'DESCRIPTION:Street sweeping in 1 hour — move your car', 'END:VALARM',
+    'END:VEVENT', 'END:VCALENDAR'
+  ].join('\r\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([ics], { type: 'text/calendar' }));
+  a.download = 'move-my-car.ics';
+  a.click();
+}
+
+// ---------- inputs ----------
+$('locate').onclick = () => {
+  if (!navigator.geolocation) { $('status').textContent = 'Location isn\'t available in this browser.'; return; }
+  $('status').textContent = 'Finding you…';
+  navigator.geolocation.getCurrentPosition(
+    p => lookup(p.coords.latitude, p.coords.longitude),
+    e => { $('status').textContent = e.code === 1 ? 'Location permission denied — type an address instead.' : 'Couldn\'t get your location.'; },
+    { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 });
+};
+async function geocode() {
+  const q = $('addr').value.trim();
+  if (!q) return;
+  $('status').textContent = 'Finding address…';
+  const u = new URL('https://nominatim.openstreetmap.org/search');
+  Object.entries({ format: 'json', limit: 1, bounded: 1, countrycodes: 'us',
+    viewbox: `${SF_BOX.w},${SF_BOX.n},${SF_BOX.e},${SF_BOX.s}`, q: q + ', San Francisco, CA' })
+    .forEach(([k, v]) => u.searchParams.set(k, v));
+  try {
+    const r = await (await fetch(u)).json();
+    if (!r.length) { $('status').textContent = 'Couldn\'t find that address in SF.'; return; }
+    lookup(+r[0].lat, +r[0].lon, q);
+  } catch (e) { $('status').textContent = 'Address lookup failed — try again.'; }
+}
+$('go').onclick = geocode;
+$('addr').addEventListener('keydown', e => { if (e.key === 'Enter') geocode(); });
+
+// ---------- deep links: ?lat=..&lon=..[&save=1]  (used by the iPhone Shortcut) ----------
+(async () => {
+  const q = new URLSearchParams(location.search);
+  const lat = parseFloat(q.get('lat')), lon = parseFloat(q.get('lon'));
+  if (!isNaN(lat) && !isNaN(lon)) {
+    await lookup(lat, lon, q.get('label') || undefined);
+    if (q.get('save') === '1' && current) saveCar(current);
+    history.replaceState(null, '', location.pathname);
+  }
+  showCar();
+})();
+</script>
+</body>
+</html>
