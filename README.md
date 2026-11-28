@@ -2,10 +2,10 @@
 
 Live at **https://www.mukulg.com/parking**
 
-One static page. Shows street sweeping (per side of the street) and time limits / permit areas
+One static page. Shows a "right now" summary (can I park, for how long, what it costs), street sweeping per side of the street, time limits / permit areas, and meter rates
 for any spot in San Francisco, straight from DataSF's live APIs. No server.
 
-- Data: DataSF street sweeping (`yhqp-riqs`), parking regulations (`hi6h-neyh`)
+- Data: DataSF street sweeping (`yhqp-riqs`), parking regulations (`hi6h-neyh`), meters (`8vzz-qzz9`), meter policies with daily rates and time limits (`qq7v-hds4`)
 - Map + address search: OpenStreetMap / Nominatim
 - "I parked here" saves the spot in the browser and can download a calendar reminder (.ics).
 - Deep link: `?lat=37.76&lon=-122.43&save=1` looks up and saves a spot (for an iPhone Shortcut).

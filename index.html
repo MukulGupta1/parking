@@ -70,7 +70,7 @@
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
 <script>
 const API = 'https://data.sf.gov/resource/';
-const SWEEP = 'yhqp-riqs', REGS = 'hi6h-neyh';
+const SWEEP = 'yhqp-riqs', REGS = 'hi6h-neyh', METERS = '8vzz-qzz9', POLICIES = 'qq7v-hds4';
 const TZ = 'America/Los_Angeles';
 const SF_BOX = { w:-122.52, s:37.70, e:-122.35, n:37.83 };
 const $ = id => document.getElementById(id);
@@ -171,6 +171,163 @@ function fmtDay(ns) {
   return new Intl.DateTimeFormat('en-US', { timeZone:TZ, weekday:'short', month:'short', day:'numeric' }).format(ns.start);
 }
 
+
+// ---------- meters: nearest general (grey-cap) meter + today's schedule ----------
+const DAYCODE = ['Su','Mo','Tu','We','Th','Fr','Sa'];
+const DAYSHORT = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+const toMin = t => { const [h, m] = String(t).split(':'); return (+h) * 60 + (+m || 0); };
+function fmtMin(m) {
+  m = ((m % 1440) + 1440) % 1440; const h = Math.floor(m / 60), mm = m % 60;
+  const ap = h >= 12 ? 'pm' : 'am', hh = h % 12 || 12;
+  return mm ? `${hh}:${String(mm).padStart(2, '0')}${ap}` : `${hh}${ap}`;
+}
+const fmtLimit = min => !min ? '' : min % 60 === 0 ? `${min / 60}-hr limit` : `${min}-min limit`;
+function nowPT() {
+  const p = ptParts(), dow = new Date(Date.UTC(p.y, p.m - 1, p.d)).getUTCDay();
+  return { ...p, dow, min: p.h * 60 + p.min, iso: `${p.y}-${String(p.m).padStart(2, '0')}-${String(p.d).padStart(2, '0')}` };
+}
+async function meterInfo(lat, lon) {
+  const all = await soql(METERS, { $where: `within_circle(shape,${lat},${lon},35) AND active_meter_flag='M'`,
+                                  $select: 'post_id,street_name,street_num,latitude,longitude,cap_color', $limit: 80 });
+  const ms = all.filter(m => m.cap_color === 'Grey');
+  if (!ms.length) return all.length ? { specialOnly: [...new Set(all.map(m => m.cap_color))] } : null;
+  ms.forEach(m => m.d = Math.hypot(...toXY(lat, lon, +m.latitude, +m.longitude)));
+  ms.sort((a, b) => a.d - b.d);
+  const near = ms.slice(0, 6), t = nowPT();
+  const pol = await soql(POLICIES, { $where: `postid in (${near.map(m => `'${m.post_id}'`).join(',')}) AND startdate <= '${t.iso}' AND enddate >= '${t.iso}'`,
+                                     $limit: 1000 });
+  const byPost = {};
+  for (const r of pol) (byPost[r.postid] ||= []).push(r);
+  const main = near.find(m => byPost[m.post_id]);
+  if (!main) return null;
+  const day = code => (byPost[main.post_id] || []).filter(r => r.dayofweek === code)
+    .map(r => ({ type: r.scheduletype, from: toMin(r.starttime), to: toMin(r.endtime),
+                 rate: r.hourlyrate ? +r.hourlyrate : null, limit: r.timelimitminutes ? +r.timelimitminutes : null }))
+    .sort((a, b) => a.from - b.from);
+  // range of current rates across nearby meters (they can differ within a block)
+  const rates = new Set();
+  for (const m of near) for (const r of (byPost[m.post_id] || []))
+    if (r.dayofweek === DAYCODE[t.dow] && r.hourlyrate && toMin(r.starttime) <= t.min && t.min < toMin(r.endtime)) rates.add(+r.hourlyrate);
+  return { count: ms.length, street: main.street_name, num: main.street_num, today: day(DAYCODE[t.dow]),
+           tomorrow: day(DAYCODE[(t.dow + 1) % 7]), dayName: DAYCODE[t.dow], ratesNow: [...rates].sort((a, b) => a - b) };
+}
+const paid = seg => seg.type === 'OP' || (seg.type === 'ALT' && seg.rate != null);
+const blocked = seg => seg.type === 'TOW' || (seg.type === 'ALT' && seg.rate == null);
+function segText(seg) {
+  if (paid(seg)) return `$${seg.rate.toFixed(2)}/hr${seg.limit ? ' · ' + fmtLimit(seg.limit) : ''}`;
+  if (seg.type === 'TOW') return '<span class="bad">no parking (tow-away)</span>';
+  if (blocked(seg)) return '<span class="bad">restricted — check signs</span>';
+  return '<span class="ok">free</span>';
+}
+// merge adjacent free/pre segments for display
+function compact(segs) {
+  const out = [];
+  for (const s of segs) {
+    const free = !paid(s) && !blocked(s), last = out[out.length - 1];
+    if (last && free && last.free && last.to === s.from) { last.to = s.to; continue; }
+    out.push({ ...s, free });
+  }
+  return out;
+}
+
+// ---------- time-limit rules (non-metered): active now? ----------
+function ruleDays(days) {
+  const d = String(days || '').toLowerCase().replace(/\s/g, '');
+  if (/^m-f$/.test(d)) return [1,2,3,4,5];
+  if (/^m-(sa|s)$/.test(d)) return [1,2,3,4,5,6];
+  if (/^m-su$/.test(d)) return [0,1,2,3,4,5,6];
+  if (d === 'sa') return [6];
+  if (d === 'm,th') return [1,4];
+  return null;
+}
+const hhmm = v => { v = +v; return Math.floor(v / 100) * 60 + v % 100; };
+function timeLimitNow(rules) {
+  const t = nowPT();
+  for (const g of rules) {
+    if (!/^time limited/i.test(g.regulation) || !g.hrlimit) continue;
+    const days = ruleDays(g.days); if (!days) continue;
+    const b = hhmm(g.hrs_begin), e = hhmm(g.hrs_end);
+    const permit = [g.rpparea1, g.rpparea2].filter(a => a && a !== '-').join(' / ');
+    if (days.includes(t.dow) && t.min >= b && t.min < e)
+      return { active: true, hours: +g.hrlimit, until: e, permit };
+    // next start within a week
+    for (let i = 0; i < 8; i++) {
+      const dow = (t.dow + i) % 7;
+      if (!days.includes(dow) || (i === 0 && t.min >= b)) continue;
+      return { active: false, hours: +g.hrlimit, startsDay: i, startsAt: b, permit };
+    }
+  }
+  return null;
+}
+
+// ---------- "right now" summary ----------
+function nowCard(c) {
+  const t = nowPT(), lines = [];
+  let head = '', cls = 'ok';
+  const m = c.meter && !c.meter.specialOnly ? c.meter : null;
+  const seg = m && m.today.find(s => s.from <= t.min && t.min < s.to);
+  if (seg) {
+    if (paid(seg)) {
+      const range = m.ratesNow.length > 1 ? `$${m.ratesNow[0].toFixed(2)}–$${m.ratesNow[m.ratesNow.length - 1].toFixed(2)}/hr` : `$${seg.rate.toFixed(2)}/hr`;
+      let stay = seg.limit ? Math.min(seg.limit, (blockedAfter(m.today, t.min) ?? 1e9) - t.min) : null;
+      head = `Pay ${range}`; cls = 'warn';
+      if (stay != null) lines.push(`You can park up to <strong>${stay >= 60 && stay % 60 === 0 ? stay / 60 + ' hr' : fmtDur(stay)}</strong> (meter time limit)`);
+      const nextFree = m.today.find(s => s.from >= seg.to && !paid(s) && !blocked(s));
+      if (nextFree) lines.push(`Meters stop at ${fmtMin(nextFree.from)}`);
+    } else if (blocked(seg)) {
+      head = seg.type === 'TOW' ? 'No parking now (tow-away)' : 'Restricted right now'; cls = 'bad';
+      lines.push(`Until ${fmtMin(seg.to)} — check the posted signs`);
+    } else {
+      const nextPaid = m.today.find(s => s.from >= t.min && paid(s));
+      head = 'Free right now';
+      lines.push(nextPaid ? `Meters start at ${fmtMin(nextPaid.from)} ($${nextPaid.rate.toFixed(2)}/hr${nextPaid.limit ? ', ' + fmtLimit(nextPaid.limit) : ''})`
+                          : 'Meters are off for the rest of today');
+    }
+  } else {
+    const tl = timeLimitNow(c.rules);
+    if (tl && tl.active) {
+      head = `Up to ${tl.hours} hr`; cls = 'warn';
+      lines.push(`Time limit until ${fmtMin(tl.until)}${tl.permit ? ` · permit area ${tl.permit} exempt` : ''}`);
+    } else if (tl) {
+      head = 'No time limit right now';
+      const when = tl.startsDay === 0 ? `today at ${fmtMin(tl.startsAt)}` : tl.startsDay === 1 ? `tomorrow at ${fmtMin(tl.startsAt)}` : `${DAYSHORT[(t.dow + tl.startsDay) % 7]} at ${fmtMin(tl.startsAt)}`;
+      lines.push(`${tl.hours}-hr limit starts ${when}${tl.permit ? ` · permit area ${tl.permit} exempt` : ''}`);
+    } else if (c.meter && c.meter.specialOnly) {
+      head = 'Loading zones only here'; cls = 'warn';
+      lines.push(`The meters nearby are special-use (${c.meter.specialOnly.map(capName).join(', ')}), not general parking — check the cap color and signs`);
+    } else {
+      head = 'No time limit on file';
+      lines.push('Free, unless the curb or a sign says otherwise');
+    }
+  }
+  const side = c.sides.find(s => s.likely) || (c.sides.length === 1 ? c.sides[0] : null);
+  if (side && side.next) {
+    const now = side.next.start <= Date.now();
+    lines.push(`<span class="${now ? 'bad' : side.next.start - Date.now() < 24*3600e3 ? 'warn' : ''}">${now ? 'Street sweeping now on this side' : `Move by ${fmtDay(side.next)} ${fmtHour(side.next.from)} for street sweeping`}</span>`);
+  }
+  return `<div class="card"><h2>Right now</h2><div class="big ${cls}">${head}</div>${lines.map(l => `<div class="muted">${l}</div>`).join('')}</div>`;
+}
+function blockedAfter(segs, min) {
+  const b = segs.find(s => s.from > min && blocked(s));
+  return b ? b.from : null;
+}
+const fmtDur = m => m >= 60 ? `${Math.floor(m / 60)} hr${m % 60 ? ' ' + (m % 60) + ' min' : ''}` : `${m} min`;
+
+const CAPS = { Yellow: 'yellow: commercial loading', Red: 'red: truck loading', Green: 'green: short-term', Black: 'black: motorcycles', Brown: 'brown: tour buses', Purple: 'purple: special' };
+const capName = c => CAPS[c] || c.toLowerCase();
+function meterCard(m) {
+  if (!m) return '';
+  if (m.specialOnly) return `<div class="card"><h2>Meters</h2><div class="muted">Only special-use meters here (${m.specialOnly.map(capName).join(', ')}). No general meter on this block.</div></div>`;
+  const rows = compact(m.today).map(s => `<li>${fmtMin(s.from)}–${fmtMin(s.to)}: ${segText(s)}</li>`).join('');
+  const tm = compact(m.tomorrow).filter(s => !s.free);
+  const tmText = tm.length ? `Tomorrow: paid ${fmtMin(tm[0].from)}–${fmtMin(tm[tm.length - 1].to)}` : 'Tomorrow: free all day';
+  return `<div class="card"><h2>Meter rates · today</h2>
+    <div class="muted" style="margin-bottom:.25rem">Nearest meter: ${m.num} ${m.street}${m.count > 1 ? ` · ${m.count} meters nearby` : ''}${m.ratesNow.length > 1 ? ' · rates vary a little along the block' : ''}</div>
+    <ul class="plain">${rows}</ul>
+    <div class="muted" style="margin-top:.35rem">${tmText}</div>
+  </div>`;
+}
+
 // ---------- lookup ----------
 let current = null;   // last lookup result {lat, lon, label, sides, nextForSide}
 
@@ -185,11 +342,13 @@ async function lookup(lat, lon, label) {
   $('results').innerHTML = '';
   overlay.clearLayers();
   try {
-    const [sweep, regs] = await Promise.all([
+    const [sweep, regs, meter] = await Promise.all([
       soql(SWEEP, { $where: `intersects(line,'${bbox(lat, lon, 45)}')`, $limit: 200 }),
       soql(REGS, { $where: `intersects(shape,'${bbox(lat, lon, 40)}')`, $limit: 100 }),
+      meterInfo(lat, lon).catch(() => null),
     ]);
     current = analyse(lat, lon, label, sweep, regs);
+    current.meter = meter;
     render(current);
     $('status').textContent = label ? label : '';
   } catch (err) {
@@ -268,7 +427,7 @@ function sideBlock(s) {
 }
 
 function render(c) {
-  let html = '';
+  let html = nowCard(c);
   html += `<div class="card"><h2>Street sweeping${c.street ? ' · ' + c.street : ''}</h2>`;
   if (c.limits) html += `<div class="muted" style="margin-bottom:.25rem">${c.limits}</div>`;
   html += c.sides.length ? c.sides.map(sideBlock).join('') : '<div class="muted">No street sweeping found for this block.</div>';
@@ -278,7 +437,7 @@ function render(c) {
   html += c.rules.length ? `<ul class="plain">${c.rules.map(ruleText).join('')}</ul>`
        : '<div class="muted">No time limits or permit rules on file for this block. Curb colors (red, yellow, white, green, blue) aren\'t in this data — check the curb.</div>';
   html += `</div>`;
-
+  html += meterCard(c.meter);
 
   html += `<div class="row"><button class="primary" id="savecar">🚗 I parked here</button></div>`;
   $('results').innerHTML = html;
